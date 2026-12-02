@@ -475,6 +475,7 @@ const labourWorkerSchema = new mongoose.Schema({
   agencyId: { type: String, default: 'Direct Hire' },
   type: { type: String, default: 'Direct' }, // Direct, Agency
   status: { type: String, default: 'Active' }, // Active, On Leave, Inactive
+  allocationStatus: { type: String, default: 'Available' }, // Available, Allocated, On Leave, Inactive
   advancePayment: { type: Number, default: 0 },
   initialAdvancePaid: { type: Number, default: 0 },
   advances: [{
@@ -723,13 +724,41 @@ const subFunctionSchema = new mongoose.Schema({
   serviceStyle: { type: String, default: 'Buffet' }
 }, { _id: false });
 
+const laborAuditEntrySchema = new mongoose.Schema({
+  timestamp: { type: String, default: () => new Date().toISOString() },
+  action: { type: String, default: 'Updated' },
+  changedBy: { type: String, default: 'Admin' },
+  previousRate: { type: Number },
+  newRate: { type: Number },
+  previousShifts: { type: Number },
+  newShifts: { type: Number },
+  previousTotal: { type: Number },
+  newTotal: { type: Number },
+  reason: { type: String, default: '' }
+}, { _id: false });
+
 const laborAllocationSchema = new mongoose.Schema({
-  agencyId: { type: String, required: true },
-  laborType: { type: String, required: true },
-  count: { type: Number, required: true },
-  shifts: { type: Number, required: true },
-  totalPayout: { type: Number, required: true },
-  status: { type: String, default: 'Pending' } // Pending, Verified, Paid, Cancelled
+  id: { type: String, default: () => `alloc_${Date.now()}_${Math.random().toString(36).slice(2, 7)}` },
+  allocationType: { type: String, default: 'Worker' }, // 'Worker' | 'Agency'
+  workerId: { type: String, default: '' },
+  workerName: { type: String, default: '' },
+  labourCategory: { type: String, default: '' },
+  agencyId: { type: String, default: '' }, // Optional for Worker Directory allocations, preserved for legacy Agency records
+  laborType: { type: String, required: true }, // Staffing Role / Category
+  shiftDate: { type: String, default: '' },
+  shiftName: { type: String, default: 'Full Day' }, // Full Day, Morning Shift, Lunch Shift, Dinner Shift, Double Shift, or Sub-function name
+  subFunctionId: { type: String, default: '' },
+  subFunctionName: { type: String, default: '' },
+  count: { type: Number, required: true, default: 1 },
+  shifts: { type: Number, required: true, default: 1 },
+  ratePerShift: { type: Number, default: 0 },
+  defaultRatePerShift: { type: Number, default: 0 },
+  adjustmentAmount: { type: Number, default: 0 },
+  adjustmentNotes: { type: String, default: '' },
+  totalPayout: { type: Number, required: true, default: 0 },
+  attendanceStatus: { type: String, default: 'Pending' }, // Pending, Present, Half-Day, Overtime, Absent
+  status: { type: String, default: 'Pending' }, // Audit Status: Pending, Verified, Paid, Cancelled
+  auditHistory: [laborAuditEntrySchema]
 }, { _id: false });
 
 const manualMaterialSchema = new mongoose.Schema({
@@ -1238,12 +1267,115 @@ const handleEventUpdate = async (req, res) => {
       payload.billing.balanceDue = Math.round((payload.billing.totalAmount - advance) * 100) / 100;
     }
 
+    // Recalculate laborCost and validate duplicate worker allocations on same event & shift
+    if (Array.isArray(payload.laborAllocations)) {
+      const seenWorkerShiftKeys = new Set();
+      for (const alloc of payload.laborAllocations) {
+        if (alloc && alloc.workerId && alloc.status !== 'Cancelled') {
+          const shiftKey = `${alloc.workerId}__${alloc.shiftDate || payload.date || existing.date || ''}__${String(alloc.shiftName || 'Full Day').trim().toLowerCase()}`;
+          if (seenWorkerShiftKeys.has(shiftKey)) {
+            return res.status(400).json({ error: `Duplicate allocation blocked: ${alloc.workerName || alloc.workerId} is already assigned to this event and shift (${alloc.shiftName || 'Full Day'}).` });
+          }
+          seenWorkerShiftKeys.add(shiftKey);
+        }
+      }
+      const totalLaborCost = payload.laborAllocations.reduce((sum, alloc) => {
+        if (!alloc || alloc.status === 'Cancelled') return sum;
+        return sum + (Number(alloc.totalPayout) || 0);
+      }, 0);
+      if (!payload.execution) {
+        payload.execution = existing.execution ? (existing.execution.toObject ? existing.execution.toObject() : { ...existing.execution }) : {};
+      }
+      if (!payload.execution.costs) {
+        payload.execution.costs = {};
+      }
+      payload.execution.costs.laborCost = Math.round(totalLaborCost * 100) / 100;
+    }
+
     const updated = await Event.findByIdAndUpdate(req.params.id, payload, { new: true });
+
+    if (Array.isArray(payload.laborAllocations)) {
+      syncWorkerAllocationStatuses().catch(e => console.warn('Worker allocation status sync warning:', e.message));
+    }
+
     res.json(toJSON(updated));
   } catch (err) {
     res.status(400).json({ error: err.message });
   }
 };
+
+// Synchronize LabourWorker allocationStatus across all active events
+const syncWorkerAllocationStatuses = async () => {
+  const activeEvents = await Event.find({ status: { $ne: 'Cancelled' } }, { laborAllocations: 1 }).lean();
+  const allocatedWorkerIds = new Set();
+  for (const ev of activeEvents) {
+    for (const alloc of (ev.laborAllocations || [])) {
+      if (alloc && alloc.workerId && alloc.status !== 'Cancelled') {
+        allocatedWorkerIds.add(String(alloc.workerId));
+      }
+    }
+  }
+  const workers = await LabourWorker.find({}, { _id: 1, status: 1, allocationStatus: 1 }).lean();
+  const bulkOps = [];
+  for (const w of workers) {
+    const isLeaveOrInactive = w.status === 'On Leave' || w.status === 'Inactive';
+    const nextAllocStatus = isLeaveOrInactive
+      ? w.status
+      : (allocatedWorkerIds.has(String(w._id)) ? 'Allocated' : 'Available');
+    if (w.allocationStatus !== nextAllocStatus) {
+      bulkOps.push({
+        updateOne: {
+          filter: { _id: w._id },
+          update: { $set: { allocationStatus: nextAllocStatus } }
+        }
+      });
+    }
+  }
+  if (bulkOps.length > 0) {
+    await LabourWorker.bulkWrite(bulkOps);
+  }
+};
+
+// Dedicated Event Labor Allocations endpoint (supports Worker Directory & legacy Agency records)
+const handleEventLaborAllocationsUpdate = async (req, res) => {
+  try {
+    const targetId = req.params.id;
+    const existing = await Event.findOne({ $or: [{ _id: targetId }, { id: targetId }] });
+    if (!existing) return res.status(404).json({ error: 'Event not found' });
+
+    const incoming = Array.isArray(req.body?.laborAllocations) ? req.body.laborAllocations : [];
+    const seenWorkerShiftKeys = new Set();
+    for (const alloc of incoming) {
+      if (alloc && alloc.workerId && alloc.status !== 'Cancelled') {
+        const shiftKey = `${alloc.workerId}__${alloc.shiftDate || existing.date || ''}__${String(alloc.shiftName || 'Full Day').trim().toLowerCase()}`;
+        if (seenWorkerShiftKeys.has(shiftKey)) {
+          return res.status(400).json({ error: `Duplicate allocation blocked: ${alloc.workerName || alloc.workerId} is already assigned to this event and shift (${alloc.shiftName || 'Full Day'}).` });
+        }
+        seenWorkerShiftKeys.add(shiftKey);
+      }
+    }
+
+    const totalLaborCost = incoming.reduce((sum, alloc) => {
+      if (!alloc || alloc.status === 'Cancelled') return sum;
+      return sum + (Number(alloc.totalPayout) || 0);
+    }, 0);
+
+    existing.laborAllocations = incoming;
+    if (!existing.execution) existing.execution = {};
+    if (!existing.execution.costs) existing.execution.costs = {};
+    existing.execution.costs.laborCost = Math.round(totalLaborCost * 100) / 100;
+    existing.markModified('laborAllocations');
+    existing.markModified('execution');
+    await existing.save();
+
+    await syncWorkerAllocationStatuses();
+    res.json(toJSON(existing));
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+};
+
+app.put(['/api/events/:id/labor-allocations', '/events/:id/labor-allocations'], handleEventLaborAllocationsUpdate);
 
 app.post('/api/events', handleEventCreation);
 app.post('/events', handleEventCreation);
@@ -1908,6 +2040,64 @@ app.post(['/api/menu-categories', '/menu-categories'], async (req, res) => {
     res.status(400).json({ error: err.message });
   }
 });
+const syncEventAllocationAttendance = async (attendanceDoc) => {
+  if (!attendanceDoc || !attendanceDoc.eventId || !attendanceDoc.workerId) return;
+  try {
+    const ev = await Event.findOne({ $or: [{ _id: attendanceDoc.eventId }, { id: attendanceDoc.eventId }] });
+    if (!ev || !Array.isArray(ev.laborAllocations) || ev.laborAllocations.length === 0) return;
+    let modified = false;
+    ev.laborAllocations = ev.laborAllocations.map(alloc => {
+      if (String(alloc.workerId || '') === String(attendanceDoc.workerId)) {
+        const allocObj = alloc.toObject ? alloc.toObject() : { ...alloc };
+        if (!allocObj.shiftDate || !attendanceDoc.date || allocObj.shiftDate === attendanceDoc.date) {
+          allocObj.attendanceStatus = attendanceDoc.status || 'Present';
+          modified = true;
+        }
+        return allocObj;
+      }
+      return alloc;
+    });
+    if (modified) {
+      ev.markModified('laborAllocations');
+      await ev.save();
+    }
+  } catch (err) {
+    console.warn('Attendance-to-allocation sync warning:', err.message);
+  }
+};
+
+app.post(['/api/labour-attendance', '/labour-attendance'], async (req, res) => {
+  try {
+    const payload = { ...req.body };
+    if (payload.id && !payload._id) payload._id = payload.id;
+    if (!payload._id) payload._id = `att_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const item = await LabourAttendance.create(payload);
+    await syncEventAllocationAttendance(item);
+    res.status(201).json(toJSON(item));
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.put(['/api/labour-attendance/:id', '/labour-attendance/:id'], async (req, res) => {
+  try {
+    const targetId = decodeURIComponent(req.params.id);
+    const payload = { ...req.body };
+    delete payload._id;
+    delete payload.id;
+    const updated = await LabourAttendance.findOneAndUpdate(
+      { $or: [{ _id: targetId }, { id: targetId }] },
+      { $set: payload },
+      { new: true }
+    );
+    if (!updated) return res.status(404).json({ error: 'Attendance record not found' });
+    await syncEventAllocationAttendance(updated);
+    res.json(toJSON(updated));
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
 createCRUDRoutes(app, '/api/venues', Venue);
 createCRUDRoutes(app, '/api/suppliers', Supplier);
 createCRUDRoutes(app, '/api/labor-rates', LaborRate);
@@ -2769,39 +2959,45 @@ app.post('/api/historical-events/ingest-batch', async (req, res) => {
 });
 
 // ─────────────────── LABOUR ATTENDANCE BATCH IMPORT ───────────────────
-app.post('/api/labour-attendance/batch', async (req, res) => {
+app.post(['/api/labour-attendance/batch', '/labour-attendance/batch'], async (req, res) => {
   try {
-    const records = req.body;
+    const records = Array.isArray(req.body) ? req.body : (req.body?.attendanceList || []);
     if (!Array.isArray(records) || records.length === 0) {
       return res.status(400).json({ error: 'Expected an array of attendance records.' });
     }
 
-    const bulkOps = records.map(rec => ({
+    const prepared = records.map(rec => ({
+      _id: String(rec.id || rec._id || `att_${Date.now()}_${Math.random().toString(36).substr(2, 6)}`),
+      workerId: String(rec.workerId || 'unknown'),
+      workerName: String(rec.workerName || 'Staff Member'),
+      date: String(rec.date || new Date().toISOString().split('T')[0]),
+      eventId: String(rec.eventId || ''),
+      eventName: String(rec.eventName || ''),
+      shiftType: String(rec.shiftType || 'Full Day'),
+      shifts: Number(rec.shifts || 1),
+      dailyRate: Number(rec.dailyRate || 900),
+      totalWage: Number(rec.totalWage || 900),
+      status: String(rec.status || 'Present'),
+      notes: String(rec.notes || '')
+    }));
+
+    const bulkOps = prepared.map(docData => ({
       updateOne: {
-        filter: { _id: String(rec.id || rec._id || `att_${Date.now()}_${Math.random().toString(36).substr(2, 6)}`) },
-        update: {
-          $set: {
-            workerId: String(rec.workerId || 'unknown'),
-            workerName: String(rec.workerName || 'Staff Member'),
-            date: String(rec.date || new Date().toISOString().split('T')[0]),
-            eventId: String(rec.eventId || ''),
-            eventName: String(rec.eventName || ''),
-            shiftType: String(rec.shiftType || 'Full Day'),
-            shifts: Number(rec.shifts || 1),
-            dailyRate: Number(rec.dailyRate || 900),
-            totalWage: Number(rec.totalWage || 900),
-            status: String(rec.status || 'Present'),
-            notes: String(rec.notes || '')
-          }
-        },
+        filter: { _id: docData._id },
+        update: { $set: docData },
         upsert: true
       }
     }));
 
     const result = await LabourAttendance.bulkWrite(bulkOps);
+    for (const docData of prepared) {
+      await syncEventAllocationAttendance(docData);
+    }
+    const savedDocs = await LabourAttendance.find({ _id: { $in: prepared.map(d => d._id) } });
     res.json({
       success: true,
       count: (result.upsertedCount || 0) + (result.modifiedCount || 0) + (result.matchedCount || 0),
+      data: savedDocs.map(toJSON),
       message: `Successfully imported ${records.length} labour attendance records.`
     });
   } catch (err) {
@@ -3156,7 +3352,19 @@ app.post('/api/seed', async (req, res) => {
       { _id: 'l2', type: 'Waiter / Service Staff', rate: 900 },
       { _id: 'l3', type: 'Bartender / Mixologist', rate: 1600 },
       { _id: 'l4', type: 'Kitchen Helper', rate: 750 },
-      { _id: 'l5', type: 'Utility Cleaner', rate: 650 }
+      { _id: 'l5', type: 'Utility Cleaner', rate: 650 },
+      { _id: 'l6', type: 'Head Cook', rate: 3500 },
+      { _id: 'l7', type: 'Assistant Cook', rate: 2200 },
+      { _id: 'l8', type: 'Sweet Master', rate: 2500 },
+      { _id: 'l9', type: 'Sweet Assistant', rate: 1500 },
+      { _id: 'l10', type: 'Management', rate: 1800 },
+      { _id: 'l11', type: 'Grinders', rate: 1200 },
+      { _id: 'l12', type: 'Cutting and Supply', rate: 1000 },
+      { _id: 'l13', type: 'Loaders', rate: 900 },
+      { _id: 'l14', type: 'Cleaners', rate: 700 },
+      { _id: 'l15', type: 'Ladies Supply', rate: 1100 },
+      { _id: 'l16', type: 'Coffee Duty', rate: 1200 },
+      { _id: 'l17', type: 'Rotti', rate: 1400 }
     ];
 
     const initialAgencies = [
