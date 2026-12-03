@@ -350,6 +350,8 @@ const rawMaterialSchema = new mongoose.Schema({
   photo: { type: String, default: '' },
   suppliers: [supplierPricingSchema]
 }, { timestamps: true });
+rawMaterialSchema.index({ name: 1, category: 1 });
+rawMaterialSchema.index({ 'suppliers.supplierId': 1 });
 const RawMaterial = mongoose.model('RawMaterial', rawMaterialSchema);
 
 // 3. Dish
@@ -394,6 +396,8 @@ const supplierSchema = new mongoose.Schema({
   notes: { type: String, default: '' },
   active: { type: Boolean, default: true }
 }, { timestamps: true });
+supplierSchema.index({ name: 1 });
+supplierSchema.index({ category: 1, status: 1 });
 const Supplier = mongoose.model('Supplier', supplierSchema);
 
 // 5. Labor Rate
@@ -718,6 +722,14 @@ const subFunctionSchema = new mongoose.Schema({
   liveStations: [{ type: String }],
   categoryOrder: [{ type: String }], // Manual category sequence
   dishOrder: [{ type: String }],     // Manual dish sequence
+  menuHierarchy: [{
+    category: { type: String, default: '' },
+    subcategories: [{
+      title: { type: String, default: '' },
+      dishIds: [{ type: String }]
+    }],
+    dishIds: [{ type: String }]
+  }],
   clientNotes: { type: String, default: '' },
   instructions: { type: String, default: '' },
   servingType: { type: String, default: 'Buffet' },
@@ -762,17 +774,25 @@ const laborAllocationSchema = new mongoose.Schema({
 }, { _id: false });
 
 const manualMaterialSchema = new mongoose.Schema({
+  rawMaterialId: { type: String, default: '' },
   name: { type: String, required: true },
   category: { type: String, required: true },
   requiredQty: { type: Number, required: true },
   unit: { type: String, required: true },
   costPerUnit: { type: Number, required: true },
   totalCost: { type: Number, required: true },
+  purchaseDate: { type: String, default: '' },
+  paymentStatus: { type: String, default: 'Pending' }, // Pending, Partial, Paid
+  paidAmount: { type: Number, default: 0 },
+  notes: { type: String, default: '' },
   supplier: {
     _id: { type: String },
     name: { type: String },
     contact: { type: String },
-    category: { type: String }
+    phone: { type: String },
+    secondaryPhone: { type: String },
+    category: { type: String },
+    subCategory: { type: String }
   }
 }, { _id: false });
 
@@ -896,6 +916,10 @@ const eventSchema = new mongoose.Schema({
     instructions: { type: String, default: '' }
   }
 }, { timestamps: true });
+eventSchema.index({ date: 1 });
+eventSchema.index({ 'customer.name': 1, eventType: 1 });
+eventSchema.index({ 'manualMaterials.supplier._id': 1 });
+eventSchema.index({ 'manualMaterials.supplier.name': 1 });
 const Event = mongoose.model('Event', eventSchema);
 
 // JSON formatting helper for API payloads
@@ -2100,6 +2124,158 @@ app.put(['/api/labour-attendance/:id', '/labour-attendance/:id'], async (req, re
 
 createCRUDRoutes(app, '/api/venues', Venue);
 createCRUDRoutes(app, '/api/suppliers', Supplier);
+
+// Supplier Supply History & Analytics Endpoint (strictly DB-driven)
+app.get(['/api/suppliers/:id/supply-history', '/suppliers/:id/supply-history'], async (req, res) => {
+  try {
+    const supId = String(req.params.id || '').trim();
+    const { eventId = '', category = '', startDate = '', endDate = '' } = req.query;
+
+    const supplierDoc = await Supplier.findOne({ _id: supId }).lean();
+    if (!supplierDoc) {
+      return res.status(404).json({ error: 'Supplier not found' });
+    }
+
+    const supNameLower = String(supplierDoc.name || '').trim().toLowerCase();
+
+    // 1. Linked Raw Materials catalog items
+    const catalogMaterialsRaw = await RawMaterial.find({ 'suppliers.supplierId': supId }).lean();
+    const catalogMaterials = catalogMaterialsRaw.map(rm => {
+      const sp = (rm.suppliers || []).find(s => String(s.supplierId) === supId);
+      return {
+        materialId: String(rm._id),
+        name: rm.name,
+        category: rm.category,
+        unit: sp?.unit || rm.unit,
+        unitPrice: sp?.price !== undefined ? Number(sp.price) : Number(rm.costPerUnit || 0),
+        baseCost: Number(rm.costPerUnit || 0),
+        notes: sp?.notes || ''
+      };
+    });
+
+    // 2. Historical & active Event manualMaterial allocations matching this supplier
+    const allEvents = await Event.find(
+      {},
+      { _id: 1, date: 1, eventType: 1, customer: 1, status: 1, manualMaterials: 1 }
+    ).lean();
+
+    const supplyRecords = [];
+    const suppliedCategories = new Set(catalogMaterials.map(m => m.category).filter(Boolean));
+    const eventSummaryMap = new Map();
+    const materialAggMap = new Map();
+
+    for (const ev of allEvents) {
+      const evId = String(ev._id);
+      const evDate = ev.date || '';
+      const evCustomer = ev.customer?.name || 'Client';
+      const evType = ev.eventType || 'Catering';
+
+      if (eventId && evId !== String(eventId)) continue;
+      if (startDate && evDate && evDate < startDate) continue;
+      if (endDate && evDate && evDate > endDate) continue;
+
+      for (const mat of (ev.manualMaterials || [])) {
+        const matSupId = String(mat?.supplier?._id || '').trim();
+        const matSupName = String(mat?.supplier?.name || '').trim().toLowerCase();
+        const matchesSupplier = (matSupId && matSupId === supId) || (supNameLower && matSupName === supNameLower);
+        if (!matchesSupplier) continue;
+
+        const matCategory = mat.category || 'General';
+        if (category && category !== 'All' && matCategory !== category) continue;
+
+        const qty = Number(mat.requiredQty) || 0;
+        const unitPrice = Number(mat.costPerUnit) || 0;
+        const totalValue = Number(mat.totalCost) || (qty * unitPrice);
+        const paidAmount = Number(mat.paidAmount) || 0;
+        const paymentStatus = mat.paymentStatus || (paidAmount >= totalValue && totalValue > 0 ? 'Paid' : paidAmount > 0 ? 'Partial' : 'Pending');
+        const purchaseDate = mat.purchaseDate || evDate;
+
+        suppliedCategories.add(matCategory);
+
+        supplyRecords.push({
+          eventId: evId,
+          customerName: evCustomer,
+          eventType: evType,
+          eventDate: evDate,
+          purchaseDate,
+          materialName: mat.name,
+          category: matCategory,
+          unit: mat.unit,
+          requiredQty: qty,
+          unitPrice,
+          totalCost: totalValue,
+          paidAmount,
+          outstandingAmount: Math.max(0, totalValue - paidAmount),
+          paymentStatus
+        });
+
+        // Aggregate by Event
+        if (!eventSummaryMap.has(evId)) {
+          eventSummaryMap.set(evId, {
+            eventId: evId,
+            customerName: evCustomer,
+            eventType: evType,
+            eventDate: evDate,
+            itemCount: 0,
+            totalQty: 0,
+            totalValue: 0,
+            paidAmount: 0
+          });
+        }
+        const evAgg = eventSummaryMap.get(evId);
+        evAgg.itemCount += 1;
+        evAgg.totalQty += qty;
+        evAgg.totalValue += totalValue;
+        evAgg.paidAmount += paidAmount;
+
+        // Aggregate by Material
+        const matKey = `${mat.name}__${matCategory}__${mat.unit}`;
+        if (!materialAggMap.has(matKey)) {
+          materialAggMap.set(matKey, {
+            name: mat.name,
+            category: matCategory,
+            unit: mat.unit,
+            unitPrice,
+            totalQtySupplied: 0,
+            totalPurchaseValue: 0,
+            eventIds: new Set()
+          });
+        }
+        const mAgg = materialAggMap.get(matKey);
+        mAgg.totalQtySupplied += qty;
+        mAgg.totalPurchaseValue += totalValue;
+        mAgg.eventIds.add(evId);
+      }
+    }
+
+    const totalPurchaseValue = supplyRecords.reduce((sum, r) => sum + r.totalCost, 0);
+    const totalPaid = supplyRecords.reduce((sum, r) => sum + r.paidAmount, 0);
+    const totalQtySupplied = supplyRecords.reduce((sum, r) => sum + r.requiredQty, 0);
+
+    res.json({
+      supplier: toJSON(supplierDoc),
+      categoriesSupplied: Array.from(suppliedCategories).sort(),
+      catalogMaterials,
+      suppliedMaterialsSummary: Array.from(materialAggMap.values()).map(m => ({
+        ...m,
+        eventCount: m.eventIds.size,
+        eventIds: Array.from(m.eventIds)
+      })),
+      eventHistory: Array.from(eventSummaryMap.values()).sort((a, b) => String(b.eventDate).localeCompare(String(a.eventDate))),
+      supplyRecords,
+      totals: {
+        totalQtySupplied: Math.round(totalQtySupplied * 100) / 100,
+        totalPurchaseValue: Math.round(totalPurchaseValue * 100) / 100,
+        totalPaid: Math.round(totalPaid * 100) / 100,
+        outstandingAmount: Math.round(Math.max(0, totalPurchaseValue - totalPaid) * 100) / 100,
+        eventsCount: eventSummaryMap.size,
+        recordsCount: supplyRecords.length
+      }
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
 createCRUDRoutes(app, '/api/labor-rates', LaborRate);
 createCRUDRoutes(app, '/api/agencies', Agency);
 createCRUDRoutes(app, '/api/events', Event);
